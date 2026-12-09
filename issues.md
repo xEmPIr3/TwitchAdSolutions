@@ -17,7 +17,7 @@ This needs to be fixed but currently the exact cause is unknown. https://github.
 
 ## The player shows a loading wheel for a long time
 
-If it says `Blocking ads (stripping)` in the top left of the stream then it's actively removing the ad segments but doesn't have a backup stream to show you. If it doesn't say `Blocking ads (stripping)` provide additional information in https://github.com/pixeltris/TwitchAdSolutions/issues/474
+If it says `Blocking ads (stripping)` in the top left of the stream then it's actively removing the ad segments but doesn't have a backup stream to show you. Since vaft 68.5.126 the player shows the last live frame and how long the ad has left during that time, rather than a black screen (`twitchAdSolutions_disableStripCurtain=true` turns this off). Reloading the page doesn't help then, because the new session usually gets the ad as well. If it doesn't say `Blocking ads (stripping)` provide additional information in https://github.com/pixeltris/TwitchAdSolutions/issues/474
 
 ## The script don't work on mobile (m.twitch.tv)
 

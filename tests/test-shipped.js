@@ -9647,6 +9647,7 @@ asyncChecks.then(() => {
     vsnBackupToken();
     stripFetchHook();
     braveFixMatching();
+    stripCurtain();
     driftGuard();
     console.log('\n' + passed + ' passed, ' + failed + ' failed');
     process.exit(failed > 0 ? 1 : 0);
@@ -10184,4 +10185,278 @@ function stallFixMinDuration() {
             assert.deepStrictEqual(f2, [3]);
         });
     }
+}
+
+// Strip curtain (#339): while an ad is stripped with no ad-free backup, the stopped player is covered
+// with its last live frame (or the channel's preview image) and the time the ad has left. The block is
+// sliced from each shipped file and run against a fake DOM, clock and <video>, and must be byte-identical
+// in all four vaft files; the worker's one-line timing post is run over the real complete30 capture.
+function stripCurtain() {
+    console.log('--- strip curtain (#339) ---');
+    const START = '    // Strip curtain (#339).';
+    const END = '    function updateAdblockBanner(data) {';
+    const POST = "                postMessage({ key: 'AdCurtain', ";
+    const blocks = {};
+    const posts = {};
+    for (const file of VAFT) {
+        check(file + ': strip curtain block, listener wiring, worker timing and opt-out are in place', () => {
+            const src = read(file);
+            const a = src.indexOf(START);
+            const b = src.indexOf(END, a);
+            assert.ok(a > 0 && b > a && src.indexOf(START, a + 1) === -1, 'block not found');
+            blocks[file] = src.slice(a, b);
+            assert.ok(src.includes('                        updateAdblockBanner(e.data);\n                        updateStripCurtain(e.data);\n'), 'the banner listener feeds the curtain');
+            assert.ok(src.includes("                    } else if (e.data.key == 'AdCurtain') {\n                        noteStripCurtainTiming(e.data);\n"), 'AdCurtain listener branch');
+            const p = src.indexOf('    async function processM3U8(');
+            const q = src.indexOf(POST, p);
+            assert.ok(p > 0 && q > p && q < src.indexOf('\n    }\n', p) && src.indexOf(POST, q + 1) === -1, 'processM3U8 posts AdCurtain, once');
+            posts[file] = src.slice(q, src.indexOf('\n', q));
+            assert.ok(src.includes('        scope.DisableStripCurtain = false;'), 'option declared, default on');
+            assert.ok(src.includes("localStorage.getItem('twitchAdSolutions_disableStripCurtain')"), 'opt-out read');
+        });
+    }
+    check('strip curtain: the block and the worker timing line are byte-identical in all four vaft files', () => {
+        const b = VAFT.map((f) => blocks[f]);
+        const p = VAFT.map((f) => posts[f]);
+        assert.ok(b[0] && b.every((v) => v === b[0]), 'block differs');
+        assert.ok(p[0] && p.every((v) => v === p[0]), 'timing line differs');
+    });
+    const block = blocks[VAFT[0]];
+    // A DOM just big enough for the curtain: tree order, isConnected, and the display in cssText.
+    const fakeDocument = (onDraw) => {
+        let root = null;
+        const make = (tag) => {
+            const style = { display: '', css: '' };
+            Object.defineProperty(style, 'cssText', {
+                set(v) { style.css = v; const m = /(?:^|;)\s*display:\s*([^;]+)/.exec(v); style.display = m ? m[1].trim() : ''; },
+                get() { return style.css; }
+            });
+            const node = {
+                tagName: tag.toUpperCase(), style, children: [], parentNode: null, attrs: {}, textContent: '', className: '',
+                setAttribute(k, v) { node.attrs[k] = String(v); },
+                removeAttribute(k) { delete node.attrs[k]; if (k === 'src') { node.src = ''; } },
+                appendChild(c) { return node.insertBefore(c, null); },
+                insertBefore(c, ref) {
+                    if (c.parentNode) { c.parentNode.children.splice(c.parentNode.children.indexOf(c), 1); }
+                    const i = ref ? node.children.indexOf(ref) : -1;
+                    if (i === -1) { node.children.push(c); } else { node.children.splice(i, 0, c); }
+                    c.parentNode = node;
+                    return c;
+                },
+                get previousSibling() { const p = node.parentNode; const i = p ? p.children.indexOf(node) : -1; return i > 0 ? p.children[i - 1] : null; },
+                get nextSibling() { const p = node.parentNode; const i = p ? p.children.indexOf(node) : -1; return i >= 0 && i + 1 < p.children.length ? p.children[i + 1] : null; },
+                get isConnected() { let n = node; while (n.parentNode) { n = n.parentNode; } return n === root; }
+            };
+            if (tag === 'canvas') {
+                node.width = 300;
+                node.height = 150;
+                node.getContext = (kind) => { assert.strictEqual(kind, '2d'); return { drawImage: (...args) => onDraw(args) }; };
+            }
+            if (tag === 'img') { node.src = ''; }
+            return node;
+        };
+        root = make('html');
+        return { root, make, createElement: make };
+    };
+    const harness = (opts) => {
+        opts = opts || {};
+        const h = { now: 1000000, hidden: false, logs: [], draws: [], timer: null, cleared: 0, pbs: { isLive: true }, drawThrows: false };
+        h.doc = fakeDocument((args) => { if (h.drawThrows) { throw new Error('tainted'); } h.draws.push(args); });
+        h.host = h.doc.make('div');
+        h.doc.root.appendChild(h.host);
+        h.video = h.doc.make('video');
+        Object.assign(h.video, { currentTime: 100, readyState: 4, paused: false, videoWidth: 1920, videoHeight: 1080 });
+        h.host.appendChild(h.video);
+        h.controls = h.doc.make('div');// the player's controls, later in the tree
+        h.host.appendChild(h.controls);
+        const fn = new Function('document', 'Date', 'setInterval', 'clearInterval', 'console', 'playerBufferState',
+            'getPlayerVideoElement', 'isDocumentHidden', 'DisableStripCurtain', 'getComputedStyle',
+            block + '\nreturn { stripCurtain, updateStripCurtain, noteStripCurtainTiming, formatStripCurtainTime };');
+        h.api = fn(h.doc, { now: () => h.now },
+            (f, ms) => { assert.strictEqual(ms, 500); h.timer = f; return 7; },
+            (id) => { assert.strictEqual(id, 7); h.timer = null; h.cleared++; },
+            { log: (m) => h.logs.push(String(m)) }, h.pbs, () => h.video, () => h.hidden, !!opts.disabled,
+            (node) => { if (node.zIndexThrows) { throw new Error('detached'); } return { zIndex: node.zIndex || 'auto' }; });
+        h.sc = h.api.stripCurtain;
+        h.banner = (hasAds, stripping) => h.api.updateStripCurtain({ hasAds: hasAds, isStrippingAdSegments: stripping });
+        // One 500ms tick of the curtain's timer; dt is how far the playhead moves during it.
+        h.tick = (dt) => { h.now += 500; h.video.currentTime += dt; if (h.timer) { h.timer(); } };
+        h.ticks = (n, dt) => { for (let i = 0; i < n; i++) { h.tick(dt); } };
+        h.shown = () => !!(h.sc.el && h.sc.el.style.display === 'block' && h.sc.el.isConnected);
+        h.text = () => (h.sc.line ? h.sc.line.textContent : '');
+        return h;
+    };
+    check('strip curtain: a midroll plays its buffered live video, then shows the last frame and the time left', () => {
+        const h = harness();
+        h.banner(false, false);
+        assert.strictEqual(h.timer, null, 'no ticker outside a break');
+        h.banner(true, false);// break detected; the picture is still live
+        assert.ok(h.timer, 'the ticker runs for the whole break');
+        assert.strictEqual(h.draws.length, 1, 'a frame taken on the first tick');
+        assert.deepStrictEqual(h.draws[0].slice(1), [0, 0, 960, 540], 'reduced to 960 wide');
+        assert.strictEqual(h.draws[0][0], h.video);
+        h.ticks(4, 0.5);
+        assert.strictEqual(h.draws.length, 3, 'at most one frame a second');
+        h.api.noteStripCurtainTiming({ endAt: 5000000, edgeAt: 5000000 - 23000, channel: 'SomeChannel' });
+        h.banner(true, true);// every backup had the ad: stripping
+        h.ticks(3, 0.5);
+        assert.ok(!h.shown(), 'live video still in the buffer plays out uncovered');
+        assert.strictEqual(h.draws.length, 4, 'frames keep coming while it does');
+        h.tick(0);
+        assert.ok(!h.shown(), 'half a second still is not stopped');
+        h.tick(0);
+        assert.ok(h.shown(), 'shown once the playhead has been still for 1s');
+        const el = h.sc.el;
+        assert.strictEqual(el.previousSibling, h.video, 'placed right after the <video>');
+        assert.strictEqual(el.nextSibling, h.controls, 'so the player controls, later in the tree, stay above it');
+        assert.ok(el.style.cssText.includes('pointer-events: none'), 'clicks go through');
+        assert.strictEqual(el.attrs['aria-hidden'], 'true');
+        assert.strictEqual(el.style.zIndex, '', 'a video with no z-index leaves the curtain to tree order');
+        assert.strictEqual(h.sc.canvas.style.display, 'block', 'the frame is shown');
+        assert.strictEqual(h.sc.img.style.display, 'none');
+        assert.deepStrictEqual(h.logs, ['[AD DEBUG] Strip curtain shown (last live frame, taken 1.5s earlier), the ad ends in about 21s']);
+        assert.strictEqual(h.text(), 'The ad ends in about 21s');
+        h.ticks(20, 0);
+        assert.strictEqual(h.text(), 'The ad ends in about 11s', 'counts down');
+        h.ticks(22, 0);
+        assert.strictEqual(h.text(), 'The ad is ending, the stream will be back shortly');
+        assert.strictEqual(h.draws.length, 4, 'no frame is taken while the curtain is up');
+        h.tick(3);// one jump over a gap is not a moving picture
+        h.tick(0);
+        assert.ok(h.shown(), 'a single jump does not take it down');
+        h.banner(false, false);// the break is over
+        assert.ok(h.shown(), 'still up until the picture moves');
+        assert.strictEqual(h.sc.frameAt, 0, 'the next break must not open on this frame');
+        h.ticks(3, 0.5);
+        assert.ok(h.shown(), '1s of movement is not enough');
+        assert.strictEqual(h.text(), 'The ad is over, the stream is coming back');
+        h.tick(0.5);
+        assert.ok(!h.shown(), 'down after 1.5s of movement');
+        assert.strictEqual(h.logs[1], '[AD DEBUG] Strip curtain hidden after 24.0s — picture moving again');
+        assert.strictEqual(h.timer, null, 'the ticker stops');
+        assert.strictEqual(h.cleared, 1);
+    });
+    check('strip curtain: a page-open preroll with no picture shows the channel preview at once, and comes down 15s after the break', () => {
+        const h = harness();
+        Object.assign(h.video, { currentTime: 0, readyState: 0, videoWidth: 0, videoHeight: 0 });
+        h.api.noteStripCurtainTiming({ endAt: 0, edgeAt: 7000, channel: 'SomeChannel' });
+        h.banner(true, true);
+        assert.ok(h.shown(), 'no picture data at all: shown at once');
+        assert.strictEqual(h.draws.length, 0);
+        assert.strictEqual(h.sc.img.src, 'https://static-cdn.jtvnw.net/previews-ttv/live_user_somechannel-640x360.jpg');
+        assert.strictEqual(h.sc.img.style.display, 'block');
+        assert.strictEqual(h.sc.canvas.style.display, 'none');
+        assert.strictEqual(h.text(), 'The stream comes back when the ad ends', 'no declared end, no countdown');
+        assert.deepStrictEqual(h.logs, ['[AD DEBUG] Strip curtain shown (channel preview image), the ad declares no end']);
+        h.sc.img.onerror();
+        assert.strictEqual(h.sc.img.style.display, 'none', 'a preview that fails to load leaves the black background');
+        h.banner(false, false);
+        h.ticks(29, 0);
+        assert.ok(h.shown());
+        h.tick(0);
+        assert.ok(!h.shown(), 'down 15s after the break when the picture never moves');
+        assert.strictEqual(h.logs[1], '[AD DEBUG] Strip curtain hidden after 15.0s — the break ended 15s ago and the picture has not moved');
+        assert.strictEqual(h.sc.img.src, '', 'the preview is released');
+        assert.strictEqual(h.timer, null);
+    });
+    check('strip curtain: not over a viewer pause, a hidden page, a non-live player, or when turned off', () => {
+        const paused = harness();
+        paused.banner(true, true);
+        paused.video.paused = true;
+        paused.ticks(10, 0);
+        assert.ok(!paused.shown(), 'paused with data in hand is the viewer, not a stopped picture');
+        paused.video.paused = false;
+        paused.video.readyState = 2;
+        paused.tick(0);
+        assert.ok(paused.shown(), 'a starved element is stopped');
+        const hidden = harness();
+        hidden.hidden = true;
+        hidden.banner(true, true);
+        hidden.ticks(6, 0);
+        assert.ok(!hidden.shown(), 'nobody sees a hidden page');
+        assert.strictEqual(hidden.draws.length, 0, 'and its decoder may be stopped, so no frame is taken');
+        hidden.hidden = false;
+        hidden.tick(0);
+        assert.ok(hidden.shown(), 'shown once the page is visible again');
+        assert.strictEqual(hidden.logs[0], '[AD DEBUG] Strip curtain shown (no picture yet), the ad declares no end');
+        const vod = harness();
+        vod.pbs.isLive = false;
+        vod.banner(true, true);
+        vod.ticks(6, 0);
+        assert.ok(!vod.shown(), 'the banner hides itself when not live, and so does the curtain');
+        const off = harness({ disabled: true });
+        off.banner(true, true);
+        off.ticks(6, 0);
+        assert.strictEqual(off.timer, null, 'turned off: no ticker');
+        assert.strictEqual(off.sc.el, null, 'and nothing built');
+    });
+    check('strip curtain: a frame that cannot be copied falls back to the preview; a curtain lost with the old player DOM is put back', () => {
+        const h = harness();
+        h.drawThrows = true;
+        h.banner(true, false);
+        assert.strictEqual(h.sc.frameAt, 0, 'a failed copy is not a frame');
+        h.api.noteStripCurtainTiming({ endAt: 90000, edgeAt: 60000, channel: 'abc' });
+        h.video.zIndexThrows = true;
+        h.banner(true, true);
+        h.ticks(2, 0);
+        assert.ok(h.shown());
+        assert.strictEqual(h.sc.el.style.zIndex, '', 'a style that cannot be read leaves tree order');
+        assert.strictEqual(h.logs[0], '[AD DEBUG] Strip curtain shown (channel preview image), the ad ends in about 29s');
+        // A reload rebuilds the player: the old subtree, curtain included, leaves the document.
+        h.doc.root.children.length = 0;
+        h.host.parentNode = null;
+        const host2 = h.doc.make('div');
+        h.doc.root.appendChild(host2);
+        h.video = h.doc.make('video');
+        Object.assign(h.video, { currentTime: 0, readyState: 1, paused: false, videoWidth: 0, videoHeight: 0, zIndex: '2' });
+        host2.appendChild(h.video);
+        h.tick(0);
+        assert.ok(h.shown(), 'put back beside the new <video>');
+        assert.strictEqual(h.sc.el.previousSibling, h.video);
+        assert.strictEqual(h.sc.el.style.zIndex, '2', 'at the z-index of a video that has one, so it is not drawn under it');
+        assert.strictEqual(h.logs.length, 2);
+    });
+    check('strip curtain: timing that cannot be this ad is ignored, and times are written m:ss from a minute', () => {
+        const h = harness();
+        h.api.noteStripCurtainTiming({ endAt: 1e12, edgeAt: 1e12 - 700000, channel: 'x' });
+        assert.strictEqual(h.sc.endsAt, 0, 'more than ten minutes away');
+        h.api.noteStripCurtainTiming({ endAt: 10, edgeAt: 0, channel: 'x' });
+        assert.strictEqual(h.sc.endsAt, 0, 'no edge');
+        h.api.noteStripCurtainTiming({ endAt: 1000, edgeAt: 5000, channel: 5 });
+        assert.strictEqual(h.sc.endsAt, h.now, 'an end the edge has passed reads as ending now');
+        assert.strictEqual(h.sc.channel, '', 'a non-string channel is dropped');
+        assert.deepStrictEqual([59, 60, 65, 754].map(h.api.formatStripCurtainTime), ['59s', '1:00', '1:05', '12:34']);
+    });
+    check('strip curtain: on the real complete30 capture the time left runs down with the playlist edge', () => {
+        const fx = require('./fixtures/midroll-complete30-2026-12-02.json');
+        const file = VAFT[0];
+        const w = workerScope(file);
+        const helpers = load([extractFunction(file, 'getDeclaredAdWindow'), extractFunction(file, 'getPlaylistEdgeMs')],
+            ['getDeclaredAdWindow', 'getPlaylistEdgeMs']);
+        const post = new Function('postMessage', 'streamInfo', 'textStr', 'getPlaylistEdgeMs', posts[file]);
+        // As processM3U8 keeps them: the furthest declared ends seen so far this break.
+        const si = { AdPodEndAt: 0, AdDeclaredEndAt: 0, ChannelName: 'somechannel' };
+        const msgs = [];
+        for (const t of fx.mediaPolls) {
+            if (!w.hasAdTags(t)) { continue; }
+            const d = helpers.getDeclaredAdWindow(t);
+            si.AdDeclaredEndAt = Math.max(si.AdDeclaredEndAt, d.endMs);
+            si.AdPodEndAt = Math.max(si.AdPodEndAt, d.podEndMs);
+            post((m) => msgs.push(m), si, t, helpers.getPlaylistEdgeMs);
+        }
+        assert.ok(msgs.length >= 30, msgs.length + ' ad-laden polls');
+        assert.ok(msgs.every((m) => m.key === 'AdCurtain' && m.channel === 'somechannel'));
+        assert.strictEqual(msgs[0].endAt, Date.parse('2026-12-02T06:15:29.110Z') + 30241, 'START-DATE + DURATION of the one ad');
+        const left = msgs.map((m) => m.endAt - m.edgeAt);
+        // Detected on the marker poll, while the ad is still only prefetch hints: the window ends 4s
+        // before the ad starts, so the whole ad and those 4s are still ahead.
+        assert.strictEqual(left[0], 4000 + 30241, 'time left at detection');
+        for (let i = 1; i < left.length; i++) {
+            assert.ok(left[i] <= left[i - 1], 'a one-ad pod never counts back up (poll ' + i + ')');
+        }
+        assert.ok(left[left.length - 1] < -20000, 'Twitch holds the ad block well past its end: ' + left[left.length - 1]);
+        const h = harness();
+        h.api.noteStripCurtainTiming(msgs[0]);
+        assert.strictEqual(h.sc.endsAt, h.now + left[0]);
+    });
 }

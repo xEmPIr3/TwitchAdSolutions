@@ -37,7 +37,7 @@ twitch-videoad.js text/javascript
         }
     }
     'use strict';
-    const ourTwitchAdSolutionsVersion = 211;// Used to prevent conflicts with outdated versions of the scripts
+    const ourTwitchAdSolutionsVersion = 212;// Used to prevent conflicts with outdated versions of the scripts
     console.log('[AD DEBUG] TwitchAdSolutions vaft v' + ourTwitchAdSolutionsVersion + ' loading');
     console.log('[AD DEBUG] Browser: ' + describeBrowserForLog(navigator.userAgent, !!navigator.brave, typeof GM_info !== 'undefined' ? GM_info : null));
     if (typeof window.twitchAdSolutionsVersion !== 'undefined' && window.twitchAdSolutionsVersion >= ourTwitchAdSolutionsVersion) {
@@ -113,6 +113,7 @@ twitch-videoad.js text/javascript
         scope.PrerollOnlyBackupPlayerTypes = [];// Candidates probed only on a PREROLL (twizen's per-shape `rolls` field). Empty since 68.5.117, when its one entry, site-PS4, was removed; the midroll gate that reads it is kept for a future candidate.
         scope.DisableVodAdBlock = false;// Replay (VOD) ad blocking: fails client-side ad requests (edge.ads.twitch.tv, amazon-adsystem.com) on /videos/<id> and /<channel>/v/<id> pages, where none of vaft's m3u8 machinery applies. Live pages are never affected. Default on. Set twitchAdSolutions_disableVodAdBlock=true to turn it OFF.
         scope.DisableInAdGapSeek = false;// In-ad frozen-buffer-gap seek (mirrors TTV-AB #33). Default on. Set twitchAdSolutions_disableInAdGapSeek=true to turn it OFF (for A/B isolation of mid-break pause/loading-circle reports).
+        scope.DisableStripCurtain = false;// Strip curtain (#339): while an ad is stripped with no ad-free backup, cover the stopped player with its last live frame (or the channel's preview image) and the time the ad has left, instead of a black picture. Visual only. Set twitchAdSolutions_disableStripCurtain=true to turn it OFF
         scope.DisableBackgroundResume = false;// Issue #255: resume a Twitch-initiated pause while the tab is hidden (retry chain, strike-capped so a deliberate media-key pause is respected). Default on. Set twitchAdSolutions_disableBackgroundResume=true to turn it OFF.
         scope.DisablePostBreakWedge = false;// Post-break video-wedge recovery (mirrors GosuDRM/TTV-AB _checkPostBreakWedge, v12.0.0). Detects "audio running, video frozen" after an ad break — playhead advancing while the decoder emits no new frames — via getVideoPlaybackQuality().totalVideoFrames, which the currentTime-based freeze checks can't see. Default on. Set twitchAdSolutions_disablePostBreakWedge=true to turn it OFF.
         scope.SkipPlayerReloadOnHevc = false;// If true this will skip player reload on streams which have 2k/4k quality (if you enable this and you use the 2k/4k quality setting you'll get error #4000 / #3000 / spinning wheel on chrome based browsers). Despite the name, gates BOTH enhanced families (HEVC and AV1) since v68.5.3.
@@ -623,6 +624,7 @@ twitch-videoad.js text/javascript
                     if (e.data.key == 'UpdateAdBlockBanner') {
                         playerBufferState.lastWorkerPollAt = Date.now();
                         updateAdblockBanner(e.data);
+                        updateStripCurtain(e.data);
                         // Every backup type had ads this break, so the worker holds one (AllBackupsAdLadenAt). The stall reloads below read this: a reload opens a fresh session with its own ad.
                         playerBufferState.allBackupsAdLaden = !!(e.data.hasAds && e.data.allBackupsAdLaden);
                         if (!e.data.hasAds) { playerBufferState.loggedAdLadenStallSkip = false; }
@@ -647,6 +649,8 @@ twitch-videoad.js text/javascript
                             try { const dv = getPlayerVideoElement() || driftVideoElement; if (dv) { dv.playbackRate = 1.0; } } catch {}
                             driftVideoElement = null;
                         }
+                    } else if (e.data.key == 'AdCurtain') {
+                        noteStripCurtainTiming(e.data);
                     } else if (e.data.key == 'PauseResumePlayer') {
                         doTwitchPlayerTask(true, false);
                     } else if (e.data.key == 'EarlyAdRelease') {
@@ -2364,6 +2368,9 @@ twitch-videoad.js text/javascript
                 if (declaredNow.podEndMs > (streamInfo.AdPodEndAt || 0)) {
                     streamInfo.AdPodEndAt = declaredNow.podEndMs;
                 }
+                // The strip curtain's countdown (main thread, noteStripCurtainTiming): the furthest
+                // declared end and this playlist's leading edge, on every ad-laden poll.
+                postMessage({ key: 'AdCurtain', endAt: Math.max(streamInfo.AdPodEndAt || 0, streamInfo.AdDeclaredEndAt || 0), edgeAt: getPlaylistEdgeMs(textStr), channel: streamInfo.ChannelName || '' });
                 // Whether ad MEDIA ever reached this playlist, which is what separates a server-side
                 // (SSAI) break from a client-side one. Nothing stripped does not mean CSAI: with
                 // BackupSwapFirst, the default, an SSAI break served from a backup strips nothing.
@@ -4828,6 +4835,208 @@ twitch-videoad.js text/javascript
             }
         }
     }
+    // Strip curtain (#339). When every backup stream had the ad too, vaft blanks the ad and the
+    // player gets segments with no frames, so the picture goes black under a loading circle until
+    // the ad ends. This covers the video with the last live frame (the channel's preview image when
+    // there is none, as on a page-open preroll) and the time the ad has left. It only draws: the
+    // worker, the player and the stall fixes run exactly as they do without it. It goes up only
+    // once the picture has stopped, so live video still buffered when stripping starts plays out
+    // first, and comes down once the playhead has moved for 1.5s, whatever the worker reports.
+    // pointer-events: none, and placed right after the <video>, so the player's controls, later in
+    // the tree, still draw above it and take clicks. Opt out: twitchAdSolutions_disableStripCurtain=true.
+    // Main scope only.
+    const stripCurtain = {
+        el: null, canvas: null, img: null, line: null,
+        frameAt: 0, channel: '', endsAt: 0,
+        inBreak: false, armed: false, breakEndedAt: 0,
+        shown: false, shownAt: 0,
+        video: null, lastTime: -1, lastMoveAt: 0, movingSince: 0,
+        timer: null
+    };
+    function buildStripCurtain() {
+        const el = document.createElement('div');
+        el.className = 'tas-strip-curtain';
+        el.setAttribute('aria-hidden', 'true');
+        el.style.cssText = 'display: none; position: absolute; top: 0; left: 0; width: 100%; height: 100%; overflow: hidden; background: #000; pointer-events: none;';
+        const picture = 'position: absolute; top: 0; left: 0; width: 100%; height: 100%; object-fit: contain; filter: brightness(0.45);';
+        const canvas = document.createElement('canvas');
+        canvas.style.cssText = picture;
+        const img = document.createElement('img');
+        img.alt = '';
+        img.style.cssText = picture;
+        // A preview that fails to load leaves the black background, not a broken-image icon.
+        img.onerror = function() { img.style.display = 'none'; };
+        const box = document.createElement('div');
+        box.style.cssText = 'position: absolute; left: 0; right: 0; bottom: 16%; padding: 0 16px; text-align: center; color: #fff; text-shadow: 0 1px 4px #000;';
+        const title = document.createElement('div');
+        title.style.cssText = 'font-size: 20px; font-weight: 600;';
+        title.textContent = 'Ad blocked';
+        const line = document.createElement('div');
+        line.style.cssText = 'font-size: 15px; margin-top: 4px;';
+        const note = document.createElement('div');
+        note.style.cssText = 'font-size: 12px; margin-top: 6px; opacity: 0.8;';
+        note.textContent = 'No ad-free stream was available, so the ad is being cut out.';
+        box.appendChild(title);
+        box.appendChild(line);
+        box.appendChild(note);
+        el.appendChild(canvas);
+        el.appendChild(img);
+        el.appendChild(box);
+        stripCurtain.el = el;
+        stripCurtain.canvas = canvas;
+        stripCurtain.img = img;
+        stripCurtain.line = line;
+    }
+    // The worker's AdCurtain message, on every ad-laden poll: the furthest declared end of the ad
+    // and the playlist's leading edge, both in the playlist's own time base, so their difference
+    // is the time left whatever this machine's clock says.
+    function noteStripCurtainTiming(data) {
+        stripCurtain.channel = typeof data.channel === 'string' ? data.channel : '';
+        const left = data.endAt > 0 && data.edgeAt > 0 ? data.endAt - data.edgeAt : NaN;
+        // An end ten minutes or more from the edge is not this ad's (a stale window).
+        stripCurtain.endsAt = Number.isFinite(left) && Math.abs(left) < 600000 ? Date.now() + Math.max(0, left) : 0;
+    }
+    // Every UpdateAdBlockBanner. The ticker runs for the whole break, so a frame is taken while the
+    // picture is still live, and for as long as the curtain stays up after it.
+    function updateStripCurtain(data) {
+        if (DisableStripCurtain) { return; }
+        const sc = stripCurtain;
+        if (sc.inBreak && !data.hasAds) {
+            // The next break must not open on this one's picture or countdown.
+            sc.breakEndedAt = Date.now();
+            sc.frameAt = 0;
+            sc.endsAt = 0;
+        }
+        sc.inBreak = !!data.hasAds;
+        sc.armed = !!(data.hasAds && data.isStrippingAdSegments && playerBufferState.isLive);
+        if ((sc.inBreak || sc.shown) && !sc.timer) {
+            sc.video = null;
+            sc.timer = setInterval(tickStripCurtain, 500);
+            tickStripCurtain();
+        }
+    }
+    function tickStripCurtain() {
+        const sc = stripCurtain;
+        const now = Date.now();
+        const video = getPlayerVideoElement();
+        if (video !== sc.video) {
+            // A new element (a reload, a channel change) starts its own baseline, counted as moving.
+            sc.video = video;
+            sc.lastTime = -1;
+            sc.lastMoveAt = now;
+            sc.movingSince = 0;
+        }
+        if (video) {
+            const t = video.currentTime;
+            if (sc.lastTime >= 0 && t > sc.lastTime + 0.05) {
+                sc.lastMoveAt = now;
+                if (!sc.movingSince) { sc.movingSince = now; }
+            } else if (sc.lastTime >= 0) {
+                sc.movingSince = 0;
+            }
+            sc.lastTime = t;
+        }
+        if (sc.shown && (!sc.el || !sc.el.isConnected)) {
+            // Removed along with the player's old DOM: put back below if the picture is still stopped.
+            sc.shown = false;
+        }
+        const hidden = isDocumentHidden();
+        if (!sc.shown) {
+            if (video && sc.inBreak && !hidden && sc.lastMoveAt === now && now - sc.frameAt >= 1000 && video.readyState >= 3 && !video.paused) {
+                captureStripCurtainFrame(video, now);
+            }
+            // Stopped: no picture data at all, or a playhead still for 1s that the viewer has not
+            // simply paused (paused with data in hand).
+            const stopped = video && (video.readyState < 2 || (now - sc.lastMoveAt >= 1000 && !(video.paused && video.readyState >= 3)));
+            if (sc.armed && stopped && !hidden) {
+                showStripCurtain(video, now);
+            }
+        } else if (sc.movingSince && now - sc.movingSince >= 1500) {
+            hideStripCurtain('picture moving again', now);
+        } else if (!sc.inBreak && now - sc.breakEndedAt >= 15000) {
+            hideStripCurtain('the break ended 15s ago and the picture has not moved', now);
+        } else {
+            renderStripCurtainText(now);
+        }
+        if (!sc.inBreak && !sc.shown) {
+            clearInterval(sc.timer);
+            sc.timer = null;
+        }
+    }
+    function captureStripCurtainFrame(video, now) {
+        const sc = stripCurtain;
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        if (!vw || !vh) { return; }
+        if (!sc.el) { buildStripCurtain(); }
+        // A reduced copy is plenty behind a dimmed curtain, and cheap to take once a second.
+        const scale = Math.min(1, 960 / vw);
+        const w = Math.max(1, Math.round(vw * scale));
+        const h = Math.max(1, Math.round(vh * scale));
+        try {
+            if (sc.canvas.width !== w || sc.canvas.height !== h) {
+                sc.canvas.width = w;
+                sc.canvas.height = h;
+            }
+            sc.canvas.getContext('2d').drawImage(video, 0, 0, w, h);
+            sc.frameAt = now;
+        } catch (err) {
+            // A frame that cannot be copied leaves the preview image to stand in.
+            sc.frameAt = 0;
+        }
+    }
+    function showStripCurtain(video, now) {
+        const sc = stripCurtain;
+        const host = video.parentNode;
+        if (!host) { return; }
+        if (!sc.el) { buildStripCurtain(); }
+        if (sc.el.parentNode !== host || sc.el.previousSibling !== video) {
+            host.insertBefore(sc.el, video.nextSibling);
+        }
+        // Paint at the <video>'s own level: a z-index on the video would otherwise cover the curtain,
+        // and the player's controls, already drawn above the video, stay above it.
+        let z = '';
+        try { z = getComputedStyle(video).zIndex; } catch (err) {}
+        sc.el.style.zIndex = z && z !== 'auto' ? z : '';
+        let source = 'no picture yet';
+        sc.canvas.style.display = 'none';
+        sc.img.style.display = 'none';
+        if (sc.frameAt && now - sc.frameAt < 120000) {
+            sc.canvas.style.display = 'block';
+            source = 'last live frame, taken ' + ((now - sc.frameAt) / 1000).toFixed(1) + 's earlier';
+        } else if (sc.channel) {
+            // Twitch's own live thumbnail of the channel: refreshed every few minutes, never an ad.
+            sc.img.style.display = 'block';
+            sc.img.src = 'https://static-cdn.jtvnw.net/previews-ttv/live_user_' + encodeURIComponent(sc.channel.toLowerCase()) + '-640x360.jpg';
+            source = 'channel preview image';
+        }
+        sc.shown = true;
+        sc.shownAt = now;
+        sc.movingSince = 0;
+        renderStripCurtainText(now);
+        sc.el.style.display = 'block';
+        console.log('[AD DEBUG] Strip curtain shown (' + source + ')' + (sc.endsAt ? ', the ad ends in about ' + Math.max(0, Math.ceil((sc.endsAt - now) / 1000)) + 's' : ', the ad declares no end'));
+    }
+    function hideStripCurtain(reason, now) {
+        const sc = stripCurtain;
+        sc.shown = false;
+        if (sc.el) { sc.el.style.display = 'none'; }
+        if (sc.img) { sc.img.removeAttribute('src'); }
+        console.log('[AD DEBUG] Strip curtain hidden after ' + ((now - sc.shownAt) / 1000).toFixed(1) + 's — ' + reason);
+    }
+    function renderStripCurtainText(now) {
+        const sc = stripCurtain;
+        if (!sc.line) { return; }
+        let text = sc.inBreak ? 'The stream comes back when the ad ends' : 'The ad is over, the stream is coming back';
+        if (sc.endsAt) {
+            const left = Math.ceil((sc.endsAt - now) / 1000);
+            text = left > 0 ? 'The ad ends in about ' + formatStripCurtainTime(left) : 'The ad is ending, the stream will be back shortly';
+        }
+        if (sc.line.textContent !== text) { sc.line.textContent = text; }
+    }
+    function formatStripCurtainTime(seconds) {
+        return seconds >= 60 ? Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0') : seconds + 's';
+    }
     function updateAdblockBanner(data) {
         if (!cachedPlayerRootDiv || !cachedPlayerRootDiv.isConnected) {
             cachedPlayerRootDiv = document.querySelector('.video-player');
@@ -5792,6 +6001,11 @@ twitch-videoad.js text/javascript
         if (lsDisableBackgroundResume === 'true') {
             DisableBackgroundResume = true;
             console.log('[AD DEBUG] Background resume DISABLED via localStorage — a hidden-tab pause during ads stays paused until tab focus (A/B isolation)');
+        }
+        const lsDisableStripCurtain = localStorage.getItem('twitchAdSolutions_disableStripCurtain');
+        if (lsDisableStripCurtain === 'true') {
+            DisableStripCurtain = true;
+            console.log('[AD DEBUG] Strip curtain DISABLED via localStorage — a stripped ad leaves the player black, as before');
         }
         const lsBackupTokensSignedOut = localStorage.getItem('twitchAdSolutions_backupTokensSignedOut');
         if (lsBackupTokensSignedOut === 'true') {

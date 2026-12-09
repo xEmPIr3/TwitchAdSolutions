@@ -1,4 +1,4 @@
-Originally forked from [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) (archived).
+Maintained independently. Forked from [ryanbr/TwitchAdSolutions](https://github.com/ryanbr/TwitchAdSolutions) (68.5.125), which was originally forked from [pixeltris/TwitchAdSolutions](https://github.com/pixeltris/TwitchAdSolutions) (archived).
 
 # TwitchAdSolutions
 
@@ -27,10 +27,10 @@ Alternatively:
 
 **There are better / easier to use methods in the above recommendations.**
 
-- vaft - [userscript](https://github.com/ryanbr/TwitchAdSolutions/raw/master/vaft/vaft.user.js) / [uBO scriptlet (userResourcesLocation)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js) / [uBO scriptlet (permalink)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/5e79c780486af2c9f3db7353d1145c459077e00c/vaft/vaft-ublock-origin.js)
+- vaft - [userscript](https://github.com/xEmPIr3/TwitchAdSolutions/raw/master/vaft/vaft.user.js) / [uBO scriptlet (userResourcesLocation)](https://raw.githubusercontent.com/xEmPIr3/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js) / [uBO scriptlet (permalink)](https://raw.githubusercontent.com/xEmPIr3/TwitchAdSolutions/5e79c780486af2c9f3db7353d1145c459077e00c/vaft/vaft-ublock-origin.js)
   - Attempts to get a clean stream as fast as it can
-  - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found)
-- video-swap-new - [userscript](https://github.com/ryanbr/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js) / [uBO scriptlet (userResourcesLocation)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/master/video-swap-new/video-swap-new-ublock-origin.js) / [uBO scriptlet (permalink)](https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/5e79c780486af2c9f3db7353d1145c459077e00c/video-swap-new/video-swap-new-ublock-origin.js)
+  - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found). Meanwhile the player shows the last live frame and how long the ad has left, instead of a black screen
+- video-swap-new - [userscript](https://github.com/xEmPIr3/TwitchAdSolutions/raw/master/video-swap-new/video-swap-new.user.js) / [uBO scriptlet (userResourcesLocation)](https://raw.githubusercontent.com/xEmPIr3/TwitchAdSolutions/master/video-swap-new/video-swap-new-ublock-origin.js) / [uBO scriptlet (permalink)](https://raw.githubusercontent.com/xEmPIr3/TwitchAdSolutions/5e79c780486af2c9f3db7353d1145c459077e00c/video-swap-new/video-swap-new-ublock-origin.js)
   - Attempts to get a clean stream
   - If it fails to get a clean stream it removes ad segments (no playback until ad-free stream is found)
   - Not recommended, `vaft` is a better script
@@ -39,7 +39,7 @@ Alternatively:
 
 - Navigate to the uBlock Origin Dashboard (the extension options)
 - Under the `My filters` tab add `twitch.tv##+js(twitch-videoad)`.
-- Under the `Settings` tab, enable `I am an advanced user`, then click the cog that appears. Modify the value of `userResourcesLocation` from `unset` to the full url of the solution you wish to use (if a url is already in use, add a space after the existing url). e.g. `userResourcesLocation https://raw.githubusercontent.com/ryanbr/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js` 
+- Under the `Settings` tab, enable `I am an advanced user`, then click the cog that appears. Modify the value of `userResourcesLocation` from `unset` to the full url of the solution you wish to use (if a url is already in use, add a space after the existing url). e.g. `userResourcesLocation https://raw.githubusercontent.com/xEmPIr3/TwitchAdSolutions/master/vaft/vaft-ublock-origin.js` 
 - To ensure uBlock Origin loads the script I recommend that you disable/enable the uBlock Origin extension (or restart your browser).
 
 To stop using a script remove the filter and make the url `unset`.
@@ -113,6 +113,11 @@ The scripts support runtime configuration via `localStorage`. Set values in the 
 - For signed-in viewers who find every backup stream carries the same ad as the stream they are watching: if Twitch decides ads per account, a signed-out backup may not get it. vaft sent backup requests this way, by accident, until v68.5.29.
 - ⚠ Twitch can still link the requests to you by IP, and a signed-in page asking for signed-out streams may itself stand out. Sub-only and age-restricted channels get no signed-out backup. The debug log adds `, signed-out token` to the `Blocking ads (...)` line when it is used.
 
+**`twitchAdSolutions_disableStripCurtain`** (default: not set, vaft only)
+- Not set - when no ad-free backup stream is available and the ad has to be cut out (the banner says `(stripping)`), the stopped player is covered with the last live frame and how long the ad has left, instead of a black screen. With no frame to show, as when a stream opens on an ad, it shows the channel's preview image instead.
+- `true` - turn that off: the player stays black during a cut-out ad, as before.
+- It only changes what is drawn over the player. Ad blocking works the same either way, and the player's controls stay usable.
+
 ```js
 // Faster post-ad transition
 localStorage.setItem('twitchAdSolutions_reloadPlayerAfterAd', 'false');
@@ -133,6 +138,7 @@ localStorage.removeItem('twitchAdSolutions_disableReloadCap');
 localStorage.removeItem('twitchAdSolutions_preferLowQualityBackup');
 localStorage.removeItem('twitchAdSolutions_backupSwapFirst');
 localStorage.removeItem('twitchAdSolutions_backupTokensSignedOut');
+localStorage.removeItem('twitchAdSolutions_disableStripCurtain');
 ```
 
 ## Known Extension Conflicts
